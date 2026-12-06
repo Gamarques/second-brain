@@ -11,6 +11,7 @@ for the new code; the runner tells you if anything old broke.
 | `node tools/test.mjs --only=engine,admin` | Limit to some workspaces. |
 | `npm run test:baseline` | Re-record the known failures (after fixing one, or accepting a new one on purpose). |
 | `npm run test:postgres` | Real-database suite (needs Docker). Not part of the runner. |
+| `bash tools/test/backup-restore.test.sh` | End-to-end test of `tools/backup.sh` and `tools/restore.sh` against Docker (needs Docker, about 5 minutes). Uses only the disposable compose project `sb-br-test` (Postgres on 127.0.0.1:55491, override with `SB_TEST_POSTGRES_PORT`) and removes it on exit. Not part of the runner. |
 
 ## Frozen contracts
 

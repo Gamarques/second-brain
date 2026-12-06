@@ -303,6 +303,58 @@ Back up PostgreSQL as one security boundary because brain content, OAuth
 artifacts, cookie/signing keys, job state, evidence, Brain Pack archives, and
 reports live together. Test full restore, not content-only restore.
 
+### Full backup and restore with the scripts
+
+`tools/backup.sh` and `tools/restore.sh` implement this (design and guards:
+`docs/plano-backup-restore.md`). Both take the compose invocation after `--`
+or from `SB_COMPOSE`; without either they run `docker compose` in the current
+directory, which is the VPS layout.
+
+```sh
+# VPS: writes second-brain-<UTC>.dump and .manifest.json (mode 0600)
+cd /opt/second-brain
+tools/backup.sh --output-dir /var/backups/second-brain
+
+# Local development stack
+SECOND_BRAIN_PUBLIC_URL=http://127.0.0.1:8080 tools/backup.sh --output-dir ~/second-brain-backups -- \
+  docker compose --project-name second-brain-dev --env-file .env --env-file .env.development \
+  -f compose.yaml -f compose.dev.yaml
+
+# Restore on the target (run from its compose directory)
+tools/restore.sh /path/to/second-brain-<UTC>.dump
+```
+
+The manifest holds no secrets: image reference and ID, migration count and
+newest migration, embedding model and dimensions, the row count of every public
+table, and the dump's SHA-256. The dump and row counts come from one database
+snapshot.
+
+`restore.sh` refuses, without changing anything, when the dump or manifest is
+missing, the SHA-256 differs, the dump's migrations are newer than (or not part
+of) the target image, a live embedding space uses another model than the
+target's `OPENROUTER_EMBEDDING_MODEL` or other dimensions than 1536,
+`SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` is missing from the target environment, or
+the target database already has rows. For a target with rows, pass
+`--force-empty-target` and type `RESTORE <database>` when prompted.
+
+The restore stops `engine`, `admin`, `automation-worker`, and `auth`, restores
+into a new database with `pg_restore --no-owner --no-privileges
+--exit-on-error`, checks row counts against the manifest, and re-checks the
+migration ledger and embedding spaces in the restored data. Only then does it
+rename the live database to `<db>_pre_restore_<UTC>` and the new one to `<db>`
+in one transaction, and start the services that were running. A failure before
+that point drops the new database and restarts the services; the previous
+database is never modified. Drop the `_pre_restore_` database once the restore
+is verified.
+
+The target must use the same `SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` as the
+source. The scripts check that the key is present, not that it is the same.
+The dump is a secret: copy it only over a private channel (Tailscale), and
+delete the dump and its manifest from every intermediate disk after use.
+
+The scripts are tested end to end against Docker with
+`bash tools/test/backup-restore.test.sh` (see `docs/testing.md`).
+
 Application rollback must keep the image and its migration history compatible
 with the database. Reusing an earlier image after a newer migration is not
 automatically safe. Restore the matching database backup when schema
