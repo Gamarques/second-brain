@@ -11,7 +11,7 @@ for the new code; the runner tells you if anything old broke.
 | `node tools/test.mjs --only=engine,admin` | Limit to some workspaces. |
 | `npm run test:baseline` | Re-record the known failures (after fixing one, or accepting a new one on purpose). |
 | `npm run test:postgres` | Real-database suite (needs Docker). Not part of the runner. |
-| `bash tools/test/backup-restore.test.sh` | End-to-end test of `tools/backup.sh` and `tools/restore.sh` against Docker (needs Docker, about 5 minutes). Uses only the disposable compose project `sb-br-test` (Postgres on 127.0.0.1:55491, override with `SB_TEST_POSTGRES_PORT`) and removes it on exit. Not part of the runner. |
+| `bash tools/test/backup-restore.test.sh` | End-to-end test of `tools/backup.sh` and `tools/restore.sh` against Docker (needs Docker, about 10 minutes). Uses only the disposable compose project `sb-br-test` and removes it on exit. Host ports on 127.0.0.1: Postgres 55491, engine 3090, auth 3091, admin 3092 (override with `SB_TEST_POSTGRES_PORT`, `SB_TEST_HTTP_PORT`, `SB_TEST_OAUTH_PORT`, `SB_TEST_ADMIN_PORT`). Seeds the source with the non-interactive owner bootstrap and checks that auth, engine and admin become healthy on the restored data without bootstrap. `SB_TEST_BUILD=1` forces the Dockerfile build that CI uses. Not part of the runner; runs in CI as the `backup-restore` job. |
 
 ## Frozen contracts
 

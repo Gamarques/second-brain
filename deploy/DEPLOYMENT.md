@@ -326,16 +326,28 @@ tools/restore.sh /path/to/second-brain-<UTC>.dump
 
 The manifest holds no secrets: image reference and ID, migration count and
 newest migration, embedding model and dimensions, the row count of every public
-table, and the dump's SHA-256. The dump and row counts come from one database
-snapshot.
+table, the dump's SHA-256, and `encryption_key_fingerprint`. The dump and row
+counts come from one database snapshot.
+
+`encryption_key_fingerprint` is HMAC-SHA256 keyed with
+`SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` over the fixed ASCII string
+`second-brain-backup-key-check-v1`. Both scripts compute it with `node` inside
+the engine image (`docker compose run --rm --no-deps engine`), from the value
+the engine container receives, so the key never reaches the host shell or a
+command line. To check a key by hand on a trusted machine:
+`printf %s second-brain-backup-key-check-v1 | openssl dgst -sha256 -hmac "$KEY"`
+(this puts the key on the command line; avoid it on shared hosts).
 
 `restore.sh` refuses, without changing anything, when the dump or manifest is
 missing, the SHA-256 differs, the dump's migrations are newer than (or not part
 of) the target image, a live embedding space uses another model than the
 target's `OPENROUTER_EMBEDDING_MODEL` or other dimensions than 1536,
-`SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` is missing from the target environment, or
-the target database already has rows. For a target with rows, pass
-`--force-empty-target` and type `RESTORE <database>` when prompted.
+`SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` is missing from the target environment or
+differs from the backup's key (fingerprint mismatch), or the target database
+already has rows. For a target with rows, pass `--force-empty-target` and type
+`RESTORE <database>` when prompted. A manifest without a fingerprint (made
+before the key check existed) is refused unless `--accept-unverified-key` is
+given; that flag never overrides a mismatch.
 
 The restore stops `engine`, `admin`, `automation-worker`, and `auth`, restores
 into a new database with `pg_restore --no-owner --no-privileges
@@ -348,8 +360,7 @@ database is never modified. Drop the `_pre_restore_` database once the restore
 is verified.
 
 The target must use the same `SECOND_BRAIN_CONFIG_ENCRYPTION_KEY` as the
-source. The scripts check that the key is present, not that it is the same.
-The dump is a secret: copy it only over a private channel (Tailscale), and
+source; `restore.sh` verifies this with the fingerprint above. The dump is a secret: copy it only over a private channel (Tailscale), and
 delete the dump and its manifest from every intermediate disk after use.
 
 The scripts are tested end to end against Docker with
