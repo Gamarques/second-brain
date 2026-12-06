@@ -87,6 +87,14 @@
 - Severity: high (blocks the Brain Pack plan for moving knowledge to the VPS)
 - Status: open
 
+### TODO-013: admin home question-box test times out under CPU load (flaky)
+- Found: 2026-12-06 while running `node tools/test.mjs` in parallel with the Docker backup/restore end-to-end test (Windows 11, Git Bash).
+- Evidence: `admin :: src/routes/home.test.tsx :: answers from the home question box and cancels a stale request` failed with `Error: Test timed out in 5000ms.` (took 5154 ms; the other 6 tests in the file passed). An immediate rerun of `node tools/test.mjs` alone reported `1171/1171 tests passed`. No admin code was changed in that branch.
+- Expected / acceptance criteria:
+  - The test does not depend on wall-clock speed (fake timers, or an explicit timeout sized for slow CI machines), and passes repeatedly under load, e.g. `npx vitest run src/routes/home.test.tsx` while another CPU-heavy job runs.
+- Severity: low (test-only; can produce a false NEW failure in the regression runner)
+- Status: open
+
 ## Done
 
 ### TODO-001: admin deployment test asserts POSIX file mode 0600 on Windows
