@@ -5,14 +5,27 @@
 #   bash tools/test/backup-restore.test.sh
 #
 # Requires Docker with Compose v2. Uses ONLY the disposable compose project
-# "sb-br-test" (its own volume sb-br-test_postgres-data, Postgres published on
-# 127.0.0.1:${SB_TEST_POSTGRES_PORT:-55491}); only postgres and the one-shot
-# migrate service run. The project is removed with "down -v" on exit, also on
-# failure. Throwaway credentials are generated into a directory under the OS
-# temp dir; no real .env file is read.
+# "sb-br-test" (its own volume sb-br-test_postgres-data). Host ports, all bound
+# to 127.0.0.1 and overridable:
+#   Postgres  SB_TEST_POSTGRES_PORT  (default 55491)
+#   engine    SB_TEST_HTTP_PORT      (default 3090)
+#   auth      SB_TEST_OAUTH_PORT     (default 3091)
+#   admin     SB_TEST_ADMIN_PORT     (default 3092)
+# The ports of the development stack (8080, 55432, 3000-3002) are refused.
+# postgres, migrate, auth, engine and admin run; automation-worker never does.
+# The project is removed with "down -v" on exit, also on failure. Throwaway
+# credentials are generated into a directory under the OS temp dir; no real
+# .env file is read.
+#
+# The source data is created the way a deployment creates it: the owner
+# account and embedding spaces come from the non-interactive bootstrap entry
+# point (bootstrap-noninteractive.js). The restored target is never
+# bootstrapped; auth, engine and admin must become healthy on restored data.
 #
 # Image: SB_TEST_IMAGE (name:tag) if set, else second-brain-dev:local when it
 # exists locally (read only), else the Dockerfile is built as sb-br-test:local.
+# SB_TEST_BUILD=1 forces the build (the path CI takes).
+# SB_TEST_HEALTH_TIMEOUT (seconds, default 180) bounds each health wait.
 #
 # Every PASS/FAIL comes from the exit status of the command under test.
 # Exit code: 0 when all cases pass, 1 otherwise.
@@ -24,6 +37,25 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 readonly BACKUP="$repo_root/tools/backup.sh"
 readonly RESTORE="$repo_root/tools/restore.sh"
 postgres_port="${SB_TEST_POSTGRES_PORT:-55491}"
+http_port="${SB_TEST_HTTP_PORT:-3090}"
+oauth_port="${SB_TEST_OAUTH_PORT:-3091}"
+admin_port="${SB_TEST_ADMIN_PORT:-3092}"
+health_timeout="${SB_TEST_HEALTH_TIMEOUT:-180}"
+readonly SERVICES=(auth engine admin)
+readonly BOOTSTRAP_MESSAGE="Bootstrap the owner account"
+
+for port in "$postgres_port" "$http_port" "$oauth_port" "$admin_port"; do
+  case "$port" in
+    8080 | 55432 | 3000 | 3001 | 3002)
+      echo "port $port belongs to the development stack; choose another" >&2
+      exit 1
+      ;;
+    '' | *[!0-9]*)
+      echo "invalid port: $port" >&2
+      exit 1
+      ;;
+  esac
+done
 
 # Variables a developer shell may carry; they would override the env files.
 unset SB_COMPOSE SB_BACKUP_DIR POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD POSTGRES_PORT \
@@ -69,7 +101,10 @@ note() {
 }
 
 # ------------------------------------------------------------------ setup
-if [ -n "${SB_TEST_IMAGE:-}" ]; then
+if [ "${SB_TEST_BUILD:-0}" = "1" ]; then
+  test_image="sb-br-test:local"
+  build_image=1
+elif [ -n "${SB_TEST_IMAGE:-}" ]; then
   test_image="$SB_TEST_IMAGE"
   build_image=0
 elif docker image inspect second-brain-dev:local >/dev/null 2>&1; then
@@ -82,8 +117,10 @@ fi
 
 db_password="$(random_secret)"
 encryption_key="$(random_secret)"
+other_encryption_key="$(random_secret)"
+owner_password="$(random_secret)"
 
-# write_env FILE [without-key] [EMBEDDING_MODEL]
+# write_env FILE ENCRYPTION_KEY [EMBEDDING_MODEL]; an empty key omits the line.
 write_env() {
   {
     printf 'POSTGRES_DB=second_brain\n'
@@ -92,24 +129,26 @@ write_env() {
     printf 'POSTGRES_BIND_ADDRESS=127.0.0.1\n'
     printf 'POSTGRES_PORT=%s\n' "$postgres_port"
     printf 'SECOND_BRAIN_BIND_ADDRESS=127.0.0.1\n'
-    printf 'SECOND_BRAIN_HTTP_PORT=3090\n'
-    printf 'SECOND_BRAIN_OAUTH_PORT=3091\n'
-    printf 'SECOND_BRAIN_ADMIN_PORT=3092\n'
+    printf 'SECOND_BRAIN_HTTP_PORT=%s\n' "$http_port"
+    printf 'SECOND_BRAIN_OAUTH_PORT=%s\n' "$oauth_port"
+    printf 'SECOND_BRAIN_ADMIN_PORT=%s\n' "$admin_port"
     printf 'SECOND_BRAIN_PUBLIC_URL=http://127.0.0.1:8090\n'
     printf 'OPENROUTER_API_KEY=sb-br-test-not-a-real-key\n'
     printf 'SECOND_BRAIN_IMAGE=%s\n' "${test_image%:*}"
     printf 'SECOND_BRAIN_IMAGE_TAG=%s\n' "${test_image##*:}"
-    [ "${2:-}" = "without-key" ] || printf 'SECOND_BRAIN_CONFIG_ENCRYPTION_KEY=%s\n' "$encryption_key"
+    [ -z "$2" ] || printf 'SECOND_BRAIN_CONFIG_ENCRYPTION_KEY=%s\n' "$2"
     [ -z "${3:-}" ] || printf 'OPENROUTER_EMBEDDING_MODEL=%s\n' "$3"
   } >"$1"
 }
 
 env_good="$work/good.env"
 env_no_key="$work/no-key.env"
+env_other_key="$work/other-key.env"
 env_other_model="$work/other-model.env"
-write_env "$env_good"
-write_env "$env_no_key" without-key
-write_env "$env_other_model" "" "openai/text-embedding-3-small"
+write_env "$env_good" "$encryption_key"
+write_env "$env_no_key" ""
+write_env "$env_other_key" "$other_encryption_key"
+write_env "$env_other_model" "$encryption_key" "openai/text-embedding-3-small"
 
 compose_with() { # $1 = env file
   printf '%s\n' docker compose --project-name "$PROJECT" --env-file "$(host_path "$1")" \
@@ -117,6 +156,7 @@ compose_with() { # $1 = env file
 }
 mapfile -t C < <(compose_with "$env_good")
 mapfile -t C_NO_KEY < <(compose_with "$env_no_key")
+mapfile -t C_OTHER_KEY < <(compose_with "$env_other_key")
 mapfile -t C_OTHER_MODEL < <(compose_with "$env_other_model")
 
 cleanup() {
@@ -163,16 +203,59 @@ reset_target() {
   "${C[@]}" run --rm migrate >/dev/null 2>&1
 }
 
-seed_source() {
+# Owner account, automation settings and the active embedding spaces come from
+# the project's own non-interactive bootstrap (credentials on stdin only).
+bootstrap_owner() {
+  printf 'owner@example.test\n%s\n' "$owner_password" |
+    "${C[@]}" run --rm --no-deps -T auth node dist/services/auth/bootstrap-noninteractive.js 2>"$work/bootstrap.err" |
+    tr -d '\r'
+}
+
+# TEST FIXTURE (not created by the application): a retired embedding space
+# with another model. A retired space must not block a restore.
+add_retired_space_fixture() {
   psql_test >/dev/null <<'SQL'
-INSERT INTO accounts (email, password_hash, role) VALUES ('owner@example.test', 'not-a-real-hash', 'owner');
-INSERT INTO embedding_spaces (entity_type, provider, model, model_revision, recipe_version, dimensions, status, promoted_at) VALUES
-  ('memory', 'openrouter', 'google/gemini-embedding-001', 'provider-managed', 'v1', 1536, 'active', now()),
-  ('knowledge_chunk', 'openrouter', 'google/gemini-embedding-001', 'provider-managed', 'v1', 1536, 'active', now());
--- A retired space with another model must not block a restore.
 INSERT INTO embedding_spaces (entity_type, provider, model, model_revision, recipe_version, dimensions, status, promoted_at, retired_at) VALUES
   ('decision', 'openrouter', 'legacy/old-embedding', 'provider-managed', 'v0', 1536, 'retired', now(), now());
 SQL
+}
+
+# Polls "docker compose ps" until every service is running and healthy.
+# Returns 1 early when one exits or restarts; sets health_detail on failure.
+health_detail=""
+wait_healthy() {
+  local deadline line service state health pending
+  deadline=$(($(date +%s) + health_timeout))
+  while :; do
+    pending=""
+    for service in "$@"; do
+      line="$("${C[@]}" ps -a --format '{{.State}}|{{.Health}}' "$service" 2>/dev/null | tr -d '\r' | head -n 1)"
+      state="${line%%|*}"
+      health="${line#*|}"
+      case "$state" in
+        running) [ "$health" = "healthy" ] || pending="$pending $service:${health:-no-health}" ;;
+        exited | dead | restarting)
+          health_detail="$service is $state: $("${C[@]}" logs --no-log-prefix --tail 2 "$service" 2>&1 | tr -d '\r' | tr '\n' ' ' | cut -c 1-300)"
+          return 1
+          ;;
+        *) pending="$pending $service:${state:-missing}" ;;
+      esac
+    done
+    [ -n "$pending" ] || return 0
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      health_detail="not healthy after ${health_timeout}s:$pending"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+health_summary() {
+  "${C[@]}" ps --format '{{.Service}}={{.Health}}' "${SERVICES[@]}" 2>/dev/null | tr -d '\r' | LC_ALL=C sort | paste -sd ' ' -
+}
+
+account_count() {
+  psql_test <<<"SELECT count(*) FROM accounts;"
 }
 
 # run_restore OUTPUT_PREFIX STDIN_FILE RESTORE_SCRIPT ARGS... ; prints the exit code
@@ -221,11 +304,49 @@ printf '%s\n' "$config_check" | grep -q 'OPENROUTER_API_KEY: sb-br-test-not-a-re
 unset config_check
 
 reset_target
-seed_source
+
+# The engine must refuse to start on a migrated database that was never
+# bootstrapped. This is what makes the healthy checks below meaningful.
+rc=0
+timeout "$health_timeout" "${C[@]}" run --rm --no-deps -T engine >"$work/empty-engine.out" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "$BOOTSTRAP_MESSAGE" "$work/empty-engine.out"; then
+  pass "engine refuses to start on an empty (never bootstrapped) database"
+  note "exit $rc: $(grep -m 1 -oF "$BOOTSTRAP_MESSAGE" "$work/empty-engine.out") ..."
+else
+  fail "engine refuses to start on an empty (never bootstrapped) database"
+  note "exit $rc: $(tail -n 2 "$work/empty-engine.out" | tr -d '\r' | tr '\n' ' ' | cut -c 1-300)"
+fi
+
+rc=0
+bootstrap_out="$(bootstrap_owner)" || rc=$?
+spaces="$(psql_test <<<"SELECT count(*) FROM embedding_spaces WHERE status = 'active';")"
+if [ "$rc" -eq 0 ] && printf '%s\n' "$bootstrap_out" | grep -qx 'OAuth owner created: owner@example.test' &&
+  [ "$(account_count)" = "1" ] && [ "${spaces:-0}" -gt 0 ]; then
+  pass "source: non-interactive bootstrap creates the owner account and $spaces active embedding spaces"
+else
+  fail "source: non-interactive bootstrap"
+  note "exit $rc: $(head -n 2 "$work/bootstrap.err" | tr '\n' ' ' | cut -c 1-300)"
+  exit 1
+fi
+add_retired_space_fixture
+
+rc=0
+"${C[@]}" up -d --no-build "${SERVICES[@]}" >"$work/up-source.log" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && wait_healthy "${SERVICES[@]}"; then
+  pass "source: auth, engine and admin healthy after bootstrap"
+  note "$(health_summary)"
+else
+  fail "source: auth, engine and admin healthy after bootstrap"
+  note "up exit $rc; $health_detail"
+  exit 1
+fi
+# Stop the services so the snapshot below and the backup see the same rows.
+"${C[@]}" stop "${SERVICES[@]}" >/dev/null 2>&1
+
 source_hash="$(content_hash)"
 source_counts="$(table_counts)"
 [ -n "$source_hash" ] && [ -n "$source_counts" ] || {
-  echo "seeding the source database failed" >&2
+  echo "reading the source database failed" >&2
   exit 1
 }
 
@@ -249,10 +370,27 @@ else
   exit 1
 fi
 
-if grep -qF -e "$db_password" -e "$encryption_key" -e "not-a-real-key" "$manifest" "$work/backup.out" "$work/backup.err"; then
+if grep -qF -e "$db_password" -e "$encryption_key" -e "$owner_password" -e "not-a-real-key" \
+  "$manifest" "$work/backup.out" "$work/backup.err"; then
   fail "backup output and manifest contain no secrets"
 else
   pass "backup output and manifest contain no secrets"
+fi
+
+# The fingerprint must be plain HMAC-SHA256(key, fixed string), so an operator
+# can recompute it with standard tools. The throwaway key goes on openssl's
+# command line here only because it is throwaway.
+fingerprint="$(sed -n 's/^  "encryption_key_fingerprint": "\([0-9a-f]*\)",$/\1/p' "$manifest")"
+if command -v openssl >/dev/null 2>&1; then
+  expected_fingerprint="$(printf '%s' 'second-brain-backup-key-check-v1' | openssl dgst -sha256 -hmac "$encryption_key" | awk '{print $NF}')"
+  if [ "${#fingerprint}" -eq 64 ] && [ "$fingerprint" = "$expected_fingerprint" ]; then
+    pass "manifest encryption_key_fingerprint = HMAC-SHA256(key, \"second-brain-backup-key-check-v1\") (checked with openssl)"
+  else
+    fail "manifest encryption_key_fingerprint = HMAC-SHA256(key, fixed string)"
+    note "manifest has '${fingerprint}'"
+  fi
+else
+  note "SKIP fingerprint cross-check: openssl not installed"
 fi
 
 case "$(uname -s)" in
@@ -324,6 +462,25 @@ expect_refusal "refuses when SECOND_BRAIN_CONFIG_ENCRYPTION_KEY is missing" \
   "SECOND_BRAIN_CONFIG_ENCRYPTION_KEY is missing from the target environment" 2 \
   "$dump" -- "${C_NO_KEY[@]}" || true
 
+other_key_case() { # $1 = restore script; returns the case result
+  RESTORE_SCRIPT="$1" expect_refusal "refuses a different SECOND_BRAIN_CONFIG_ENCRYPTION_KEY (fingerprint mismatch)" \
+    "encryption key fingerprint mismatch" 2 "$dump" -- "${C_OTHER_KEY[@]}"
+}
+other_key_case "$RESTORE" || true
+
+expect_refusal "--accept-unverified-key does not bypass a fingerprint mismatch" \
+  "encryption key fingerprint mismatch" 2 --accept-unverified-key "$dump" -- "${C_OTHER_KEY[@]}" || true
+
+unverified="$(copy_backup no-fingerprint)"
+unverified_manifest="${unverified%.dump}.manifest.json"
+sed -e '/^  "encryption_key_fingerprint": /d' -e '/^  "encryption_key_fingerprint_method": /d' \
+  "$unverified_manifest" >"$unverified_manifest.tmp" && mv "$unverified_manifest.tmp" "$unverified_manifest"
+no_fingerprint_case() { # $1 = restore script; returns the case result
+  RESTORE_SCRIPT="$1" expect_refusal "refuses a manifest without encryption_key_fingerprint (older backup)" \
+    "the manifest has no encryption_key_fingerprint" 2 "$unverified" -- "${C[@]}"
+}
+no_fingerprint_case "$RESTORE" || true
+
 # --------------------------------------------------------------- happy path
 rc="$(run_restore "$work/happy" /dev/null "$RESTORE" "$dump" -- "${C[@]}")"
 restored_hash="$(content_hash)"
@@ -336,6 +493,27 @@ else
   note "exit $rc; hash equal: $([ "$restored_hash" = "$source_hash" ] && echo yes || echo no); counts equal: $([ "$restored_counts" = "$source_counts" ] && echo yes || echo no)"
   note "stderr: $(head -n 3 "$work/happy.err" | tr '\n' ' ')"
 fi
+
+# ------------------------------------------- services on the restored data
+# The target was never bootstrapped: everything the services need (account,
+# embedding spaces, signing keys) must come from the dump.
+manifest_migrations="$(sed -n 's/^  "migrations_count": \([0-9]*\),$/\1/p' "$manifest")"
+rc=0
+"${C[@]}" up -d --no-build "${SERVICES[@]}" >"$work/up-restored.log" 2>&1 || rc=$?
+health_detail=""
+healthy=0
+[ "$rc" -eq 0 ] && wait_healthy "${SERVICES[@]}" && healthy=1
+ledger="$(psql_test <<<"SELECT count(*) FROM drizzle.__drizzle_migrations;")"
+bootstrap_logged="$("${C[@]}" logs engine 2>&1 | grep -cF "$BOOTSTRAP_MESSAGE" || true)"
+if [ "$healthy" -eq 1 ] && [ "$(account_count)" = "1" ] && [ "$(content_hash)" = "$source_hash" ] &&
+  [ "$ledger" = "$manifest_migrations" ] && [ "$bootstrap_logged" = "0" ]; then
+  pass "auth, engine and admin become healthy on the restored database without bootstrap"
+  note "$(health_summary); accounts 1; migrations $ledger (unchanged by migrate)"
+else
+  fail "auth, engine and admin become healthy on the restored database without bootstrap"
+  note "up exit $rc; ${health_detail:-healthy}; accounts $(account_count); migrations $ledger (manifest $manifest_migrations); bootstrap message in engine log: $bootstrap_logged"
+fi
+"${C[@]}" stop "${SERVICES[@]}" >/dev/null 2>&1
 
 # ------------------------------------------------------- non-empty target
 expect_refusal "refuses a non-empty target without --force-empty-target" "already has data" 2 \
@@ -366,6 +544,22 @@ sed -e 's/^    "accounts": 1,/    "accounts": 2,/' \
 STDIN_FILE="$work/confirmation" expect_refusal "row-count verification failure leaves the live database intact" \
   "row counts in the restored database differ" 1 --force-empty-target "$miscount" -- "${C[@]}" || true
 
+rc="$(run_restore "$work/unverified" "$work/confirmation" "$RESTORE" --force-empty-target --accept-unverified-key \
+  "$unverified" -- "${C[@]}")"
+if [ "$rc" = "0" ] && [ "$(content_hash)" = "$source_hash" ] &&
+  grep -qF "encryption key was NOT verified" "$work/unverified.err"; then
+  pass "--accept-unverified-key restores a manifest without fingerprint and warns"
+  note "$(grep -m 1 'NOT verified' "$work/unverified.err")"
+else
+  fail "--accept-unverified-key restores a manifest without fingerprint and warns"
+  note "exit $rc; stderr: $(head -n 3 "$work/unverified.err" | tr '\n' ' ')"
+fi
+
+# Final restore with the services running: restore.sh must stop them, swap
+# the databases, and start them again, healthy, on the restored data.
+rc=0
+"${C[@]}" up -d --no-build "${SERVICES[@]}" >"$work/up-before-forced.log" 2>&1 || rc=$?
+[ "$rc" -eq 0 ] && wait_healthy "${SERVICES[@]}" || note "services not healthy before the forced restore: $health_detail"
 databases_before="$(psql_test postgres <<<"SELECT count(*) FROM pg_database WHERE datname LIKE 'second_brain_pre_restore_%';")"
 rc="$(run_restore "$work/forced" "$work/confirmation" "$RESTORE" --force-empty-target "$dump" -- "${C[@]}")"
 databases_after="$(psql_test postgres <<<"SELECT count(*) FROM pg_database WHERE datname LIKE 'second_brain_pre_restore_%';")"
@@ -378,6 +572,16 @@ else
   fail "--force-empty-target with confirmation"
   note "exit $rc; pre_restore databases $databases_before -> $databases_after; leftover restore databases $leftover"
   note "stderr: $(head -n 3 "$work/forced.err" | tr '\n' ' ')"
+fi
+
+health_detail=""
+if grep -q '^restore: stopping ' "$work/forced.out" && grep -q '^restore: starting ' "$work/forced.out" &&
+  wait_healthy "${SERVICES[@]}" && [ "$(account_count)" = "1" ]; then
+  pass "restore.sh stops the running services and restarts them healthy on the restored database"
+  note "$(grep -m 1 '^restore: starting ' "$work/forced.out"); $(health_summary)"
+else
+  fail "restore.sh stops the running services and restarts them healthy on the restored database"
+  note "${health_detail:-no stop/start lines}; stdout: $(tr '\n' ' ' <"$work/forced.out" | cut -c 1-300)"
 fi
 
 # ------------------------------------------------------------ mutation check
@@ -397,6 +601,39 @@ else
   failed=$((failed - 1))
   pass "mutation check: disabling the embedding guard makes the model-mismatch test fail ($mutations call sites disabled)"
 fi
+
+# Disable the encryption key guard; both key cases must fail. The mutant
+# restores into the target, so the target is reset before each case.
+key_mutant="$work/restore.key-mutant.sh"
+sed 's/^check_encryption_key$/: mutated check_encryption_key/' "$RESTORE" >"$key_mutant"
+key_mutations="$(grep -c '^: mutated check_encryption_key$' "$key_mutant" || true)"
+printf '      (key mutation case output follows; FAIL lines here are expected)\n'
+if [ "$key_mutations" -ne 1 ]; then
+  fail "mutation check: could not disable the encryption key guard ($key_mutations call sites)"
+else
+  reset_target
+  mismatch_caught=1
+  if other_key_case "$key_mutant"; then
+    passed=$((passed - 1))
+    mismatch_caught=0
+  else
+    failed=$((failed - 1))
+  fi
+  reset_target
+  missing_caught=1
+  if no_fingerprint_case "$key_mutant"; then
+    passed=$((passed - 1))
+    missing_caught=0
+  else
+    failed=$((failed - 1))
+  fi
+  if [ "$mismatch_caught" -eq 1 ] && [ "$missing_caught" -eq 1 ]; then
+    pass "mutation check: disabling the encryption key guard makes the key-mismatch and missing-fingerprint tests fail"
+  else
+    fail "mutation check: tests still pass with the encryption key guard disabled (mismatch caught: $mismatch_caught, missing caught: $missing_caught)"
+  fi
+fi
+
 if [ "$(sha256_of "$RESTORE")" = "$restore_sha_before" ]; then
   pass "tools/restore.sh is unchanged after the mutation check"
 else
