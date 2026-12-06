@@ -23,6 +23,13 @@
 #   second-brain-<UTC timestamp>.dump           pg_dump custom format (-Fc)
 #   second-brain-<UTC timestamp>.manifest.json  metadata, no secrets
 #
+# The manifest records a fingerprint of SECOND_BRAIN_CONFIG_ENCRYPTION_KEY:
+# HMAC-SHA256 keyed with the key over the fixed string
+# "second-brain-backup-key-check-v1", computed inside the engine image with
+# the value the engine container receives. tools/restore.sh recomputes it on
+# the target and refuses another key. The key itself is never read by this
+# shell, passed on a command line, printed, or stored.
+#
 # The dump is taken inside the postgres container and copied out with
 # "docker cp" (binary data never passes through a shell pipe). The dump and
 # the row counts in the manifest come from one exported snapshot, so they
@@ -45,7 +52,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 output_dir="${SB_BACKUP_DIR:-}"
@@ -120,9 +127,25 @@ engine_field() {
     }' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
 }
 
+# HMAC-SHA256 keyed with SECOND_BRAIN_CONFIG_ENCRYPTION_KEY over a fixed
+# string. Runs node inside the engine image, so the key stays in the container
+# environment and never reaches this shell or a command line. tools/restore.sh
+# has the same function; keep both in sync.
+key_fingerprint() {
+  compose run --rm --no-deps -T --entrypoint node engine -e \
+    "const k=process.env.SECOND_BRAIN_CONFIG_ENCRYPTION_KEY||'';if(!k)process.exit(3);process.stdout.write(require('crypto').createHmac('sha256',k).update('second-brain-backup-key-check-v1').digest('hex'))" \
+    2>/dev/null | tr -d '\r'
+}
+
+is_fingerprint() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
 command -v docker >/dev/null 2>&1 || die "docker is not installed"
 postgres_container="$(compose ps -q postgres 2>/dev/null || true)"
 [ -n "$postgres_container" ] || die "the postgres service is not running in this compose project"
+key_fingerprint="$(key_fingerprint)" && is_fingerprint "$key_fingerprint" ||
+  die "could not compute the SECOND_BRAIN_CONFIG_ENCRYPTION_KEY fingerprint in the engine image (is the key set?)"
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 created_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -229,6 +252,8 @@ embedding_dimensions="$(printf '%s\n' "$metadata" | awk -F'|' '$1 == "space" && 
   printf '  "migrations_count": %s,\n' "$migrations_count"
   printf '  "migrations_max_id": %s,\n' "${migrations_max_id:-0}"
   printf '  "migrations_max_created_at": %s,\n' "${migrations_max_created_at:-0}"
+  printf '  "encryption_key_fingerprint": "%s",\n' "$key_fingerprint"
+  printf '  "encryption_key_fingerprint_method": "hmac-sha256/second-brain-backup-key-check-v1",\n'
   printf '  "embedding_model": "%s",\n' "$(json_escape "$embedding_model")"
   printf '  "embedding_dimensions": "%s",\n' "$(json_escape "$embedding_dimensions")"
   printf '  "embedding_spaces": [\n'

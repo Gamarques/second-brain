@@ -2,7 +2,7 @@
 # Restore a Second Brain backup made by tools/backup.sh (docs/plano-backup-restore.md).
 #
 # Usage:
-#   tools/restore.sh [--force-empty-target] DUMP_FILE [-- COMPOSE COMMAND...]
+#   tools/restore.sh [--force-empty-target] [--accept-unverified-key] DUMP_FILE [-- COMPOSE COMMAND...]
 #
 # DUMP_FILE is second-brain-<UTC>.dump; second-brain-<UTC>.manifest.json must
 # sit next to it. The compose invocation comes from the arguments after "--",
@@ -12,6 +12,12 @@
 # Refuses, with a one-line reason and without changing anything, when:
 #   - the dump or its manifest is missing, or the dump's SHA-256 differs;
 #   - SECOND_BRAIN_CONFIG_ENCRYPTION_KEY is missing from the target env;
+#   - the target's SECOND_BRAIN_CONFIG_ENCRYPTION_KEY is not the key the backup
+#     was made with: the manifest's encryption_key_fingerprint (HMAC-SHA256
+#     keyed with the key over "second-brain-backup-key-check-v1", computed in
+#     the engine image) differs from the one recomputed on the target. A
+#     manifest without a fingerprint (older backup) is refused unless
+#     --accept-unverified-key is given; that flag never bypasses a mismatch;
 #   - the dump's migration history is newer than (or not part of) the
 #     migrations shipped in the target image;
 #   - a live embedding space in the dump uses another model than the target's
@@ -57,16 +63,21 @@ refuse() {
 }
 
 usage() {
-  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
 }
 
 force_empty_target=0
+accept_unverified_key=0
 dump_path=""
 compose_cmd=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --force-empty-target)
       force_empty_target=1
+      shift
+      ;;
+    --accept-unverified-key)
+      accept_unverified_key=1
       shift
       ;;
     -h | --help)
@@ -167,6 +178,20 @@ manifest_spaces() {
     sed -n 's/.*"model": "\(\([^"\\]\|\\.\)*\)", "model_revision".*"dimensions": \([0-9]*\), "status": "\([a-z]*\)".*/\4|\1|\3/p'
 }
 
+# HMAC-SHA256 keyed with SECOND_BRAIN_CONFIG_ENCRYPTION_KEY over a fixed
+# string. Runs node inside the engine image, so the key stays in the container
+# environment and never reaches this shell or a command line. tools/backup.sh
+# has the same function; keep both in sync.
+key_fingerprint() {
+  compose run --rm --no-deps -T --entrypoint node engine -e \
+    "const k=process.env.SECOND_BRAIN_CONFIG_ENCRYPTION_KEY||'';if(!k)process.exit(3);process.stdout.write(require('crypto').createHmac('sha256',k).update('second-brain-backup-key-check-v1').digest('hex'))" \
+    2>/dev/null | tr -d '\r'
+}
+
+is_fingerprint() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
 is_uint() {
   case "$1" in
     '' | *[!0-9]*) return 1 ;;
@@ -220,6 +245,25 @@ fi
 target_model="$(engine_field "$target_config" OPENROUTER_EMBEDDING_MODEL)"
 unset target_config
 [ -n "$target_model" ] || target_model="$DEFAULT_EMBEDDING_MODEL"
+
+# Guard: the target must use the same encryption key as the backup, or the
+# encrypted configuration in the dump is unreadable.
+check_encryption_key() {
+  local expected actual
+  expected="$(manifest_value encryption_key_fingerprint)"
+  if [ -z "$expected" ]; then
+    [ "$accept_unverified_key" -eq 1 ] ||
+      refuse "the manifest has no encryption_key_fingerprint (backup made before key checks); rerun with --accept-unverified-key only if the target uses the source's SECOND_BRAIN_CONFIG_ENCRYPTION_KEY"
+    printf 'restore: warning: the encryption key was NOT verified (--accept-unverified-key)\n' >&2
+    return 0
+  fi
+  is_fingerprint "$expected" || refuse "the manifest has an invalid encryption_key_fingerprint"
+  actual="$(key_fingerprint)" && is_fingerprint "$actual" ||
+    die "could not compute the SECOND_BRAIN_CONFIG_ENCRYPTION_KEY fingerprint in the target image"
+  [ "$actual" = "$expected" ] ||
+    refuse "encryption key fingerprint mismatch: the target's SECOND_BRAIN_CONFIG_ENCRYPTION_KEY is not the key the backup was made with"
+}
+check_encryption_key
 
 # Guard: embedding model and dimensions. $1 = "status|model|dimensions" lines.
 check_embedding_spaces() {
