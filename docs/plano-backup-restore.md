@@ -50,7 +50,7 @@ Motivos:
 | Fase | O que | Critério de aceitação |
 |---|---|---|
 | B0 (feito, secção 9) | Ensaio manual local: dump -> instância descartável (volume e porta diferentes) -> restore -> engine `healthy` sem bootstrap -> login com a mesma conta -> pergunta cita um documento antigo | Os dados lidos são iguais aos da origem; nenhum passo exigiu `dev:bootstrap` |
-| B1 | `tools/backup.sh` e `tools/restore.sh` com os guardas da secção 4, mais testes (restore com chave errada, imagem antiga, destino com dados, dump corrompido) | Cada guarda recusa com mensagem clara; teste verde em CI |
+| B1 (feito, PR #12) | `tools/backup.sh` e `tools/restore.sh` com os guardas da secção 4, mais testes (restore com chave errada, imagem antiga, destino com dados, dump corrompido) | Cada guarda recusa com mensagem clara; teste verde em CI |
 | B2 | Subida real: chave de encriptação no `.env` da VPS, deploy com base vazia, restore, reconectar clientes | Checklist da secção 6 |
 | B3 | Backup diário agendado na VPS (disco local) com retenção 7 diários / 4 semanais / 6 mensais, mais um dump antes de cada deploy com migração nova (guardar os 3 últimos) | Restauro de um backup agendado testado |
 | B4 | Cópia encriptada fora da VPS: `restic` para o Backblaze B2 (grátis até 10 GB), só depois de B3 estável | Restauro a partir do B2 testado numa máquina limpa |
