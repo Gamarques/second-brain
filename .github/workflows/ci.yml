@@ -64,3 +64,20 @@ jobs:
         run: npm ci
       - name: Run PostgreSQL integration tests
         run: npm run test:postgres
+
+  backup-restore:
+    name: Backup and restore end-to-end (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint shell scripts
+        run: >-
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt
+          koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+          -S warning tools/*.sh tools/test/*.sh
+      # The runner has no second-brain-dev:local image, so the test builds the
+      # Dockerfile as sb-br-test:local and runs only the sb-br-test project.
+      - name: Run backup/restore end-to-end test
+        run: bash tools/test/backup-restore.test.sh

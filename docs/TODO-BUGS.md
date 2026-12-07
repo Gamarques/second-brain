@@ -52,6 +52,49 @@
 - Severity: low (confusing first-run UX, no functional defect)
 - Status: open
 
+### TODO-010: password recovery via email (feature)
+- Found: 2026-12-04, when the owner could not sign in to the local instance and `npm run dev:bootstrap` answered "The bootstrap state does not match this request." (the repo has no password reset path; the only fix was wiping the database).
+- Evidence: `apps/server/src/services/auth/bootstrap-account.ts` and `user-store.ts` only create/verify the owner; no reset flow, no mail sender found in the repo.
+- Expected / acceptance criteria:
+  - A "forgot password" flow on the OAuth sign-in page: the user submits an email, receives a single-use, expiring (short TTL) reset link, and sets a new password.
+  - Same response whether or not the email exists (no account enumeration); rate limits per email and per IP; token stored hashed; token invalidated after use; existing sessions/refresh tokens revoked after a reset.
+  - Mail transport is configurable by env (SMTP) and optional: with no SMTP set, the flow is disabled, and an operator CLI reset (`npm run dev:reset-password`, interactive, never prints the password) covers local/VPS.
+  - Works for local (`127.0.0.1`) and production (`SECOND_BRAIN_PUBLIC_URL`) links; documented in `deploy/DEPLOYMENT.md` and the getting-started docs; migration frozen in the contract tests.
+  - Tests: token expiry, reuse, wrong token, rate limit, no enumeration.
+  - Needs a short plan doc (`docs/plano-recuperacao-senha.md`) reviewed before implementation.
+- Severity: medium (feature; blocks recovering an owner account without data loss)
+- Status: open
+
+### TODO-011: Claude Code cannot authenticate over loopback (invalid_redirect_uri with client ID metadata document)
+- Found: 2026-12-04 while connecting Claude Code 2.1.295 to `http://127.0.0.1:8080/mcp`
+- Evidence: `error=invalid_redirect_uri ... did not match any of the client's registered redirect_uris`. Claude Code uses `client_id=https://claude.ai/oauth/claude-code-client-metadata`, whose document lists `http://localhost/callback` and `http://127.0.0.1/callback` (no port), but it sends `redirect_uri=http://localhost:<random port>/callback`. Reproduced with curl against `/auth`: port 39373 -> 400, no port -> 303. oidc-provider treats the client as `application_type: web` (not set in the document), so loopback ports are matched exactly (RFC 8252 section 7.3 says to allow any port).
+- Expected / acceptance criteria:
+  - A client whose metadata document (CIMD) or DCR registration lists a loopback redirect URI without a port may authenticate with any loopback port, on `localhost`, `127.0.0.1` and `[::1]`; non-loopback and https redirects stay exact-match.
+  - Regression test for both the CIMD and DCR paths; contract tests stay green; no weakening of `safeClientMetadataUrl`.
+  - Documented in `docs/getting-started.*` section 4.
+- Workaround (verified): register a DCR client with `redirect_uris:["http://localhost:39373/callback"]` and `claude mcp add --transport http -s local --client-id <id> --callback-port 39373 second-brain <url>`.
+- Severity: medium (blocks the documented Claude Code flow locally; production https is unaffected only if the client registers an https redirect, unverified)
+- Status: open
+
+### TODO-012: Brain Pack import stays in "indexing"; worker job fails in ~25 ms with BRAIN_PACK_IMPORT_FAILED and no logged cause
+- Found: 2026-12-05 during the local export/import rehearsal (dev stack, 2 documents, 1.9 KB pack exported from the same brain and re-imported into a new folder).
+- Evidence: export completed and the archive is valid (SHA-256 equals the UI fingerprint). Import validated and previewed ("2 new"), review frozen, Publish clicked; the run sits at `indexing`, progress `{"stage":"queued","processedItems":0}`. Worker log: `job_started` then `job_retry_scheduled code=BRAIN_PACK_IMPORT_FAILED` 20-30 ms later, attempts 1-3 (19:58:30, 19:59:00, 20:00:00). Network from the worker to openrouter.ai returned 200 at the time, the 2 documents typed in the UI embedded fine, and `embedding_spaces` has an active `knowledge_chunk` space, so it is not an obvious provider/TLS failure.
+- Root cause not found: `brain-pack-runner.ts` `failure()` collapses any untyped error from `service.index()` into `BRAIN_PACK_IMPORT_FAILED` and the original `cause` is never logged, so the real exception is invisible.
+- Expected / acceptance criteria:
+  - The worker logs the sanitized cause class/code of an untyped failure (no content, no keys) so this is diagnosable.
+  - Root cause identified and fixed; importing a pack that was exported from the same brain reaches `completed` with documents, revisions and embeddings published.
+  - Regression test for the failing path.
+- Severity: high (blocks the Brain Pack plan for moving knowledge to the VPS)
+- Status: open
+
+### TODO-013: admin home question-box test times out under CPU load (flaky)
+- Found: 2026-12-06 while running `node tools/test.mjs` in parallel with the Docker backup/restore end-to-end test (Windows 11, Git Bash).
+- Evidence: `admin :: src/routes/home.test.tsx :: answers from the home question box and cancels a stale request` failed with `Error: Test timed out in 5000ms.` (took 5154 ms; the other 6 tests in the file passed). An immediate rerun of `node tools/test.mjs` alone reported `1171/1171 tests passed`. No admin code was changed in that branch.
+- Expected / acceptance criteria:
+  - The test does not depend on wall-clock speed (fake timers, or an explicit timeout sized for slow CI machines), and passes repeatedly under load, e.g. `npx vitest run src/routes/home.test.tsx` while another CPU-heavy job runs.
+- Severity: low (test-only; can produce a false NEW failure in the regression runner)
+- Status: open
+
 ## Done
 
 ### TODO-001: admin deployment test asserts POSIX file mode 0600 on Windows
